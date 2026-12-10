@@ -1,0 +1,99 @@
+# x11-wm-probe
+
+`x11-wm-probe` checks whether an X11 window manager (WM) survives the X11 protocol patterns that Avalonia applications use.
+It also records WM crashes, WM restarts and `PropertyNotify` storms on the root window.
+
+The tool has four parts:
+
+1. **Monitor.** A separate X connection watches the root window. It reports:
+   - when the WM disappears, appears or is replaced (`WM_S0` selection owner and `_NET_SUPPORTING_WM_CHECK`),
+   - `PropertyNotify` storms, with the atoms that cause them,
+   - processes of the current user that exit and start again with the same command line (a restart or a crash loop).
+2. **Repro.** A plain Xlib client (no toolkit) does the patterns one at a time. After each step, the tool checks whether the WM is still the same process.
+3. **Avalonia check.** As a final check, the tool starts an Avalonia "Hello, World!" application in a child process. The application maximizes, goes fullscreen, minimizes, restores, shows a modal dialog, hides and shows again. The tool also reports if the UI thread of the application gets blocked.
+4. **Log.** All output goes to the console and to a log file.
+
+## Build
+
+You need the .NET 8 SDK or later.
+
+```sh
+dotnet build -c Release
+```
+
+To make one binary that runs without an installed .NET runtime:
+
+```sh
+./publish.sh              # out/linux-x64/x11-wm-probe
+./publish.sh linux-arm64  # out/linux-arm64/x11-wm-probe
+```
+
+The Avalonia check uses Avalonia 12.2.0. To test the Avalonia version that your application uses, add `-p:AvaloniaVersion=<version>`. For example:
+
+```sh
+./publish.sh linux-x64 -p:AvaloniaVersion=11.3.0
+```
+
+## Run
+
+Run the tool in the X11 session that has the problem:
+
+```sh
+./x11-wm-probe
+```
+
+The full run takes about 2 minutes. During the run, test windows open and close. Do not use the desktop during the run.
+
+When the run is complete, send the log file (`x11-wm-probe-<time>.log` in the current directory) to the Avalonia team.
+
+### Useful options
+
+| Option | Description |
+|---|---|
+| `--list-steps` | Show the repro steps. |
+| `--steps a,b` | Run only the given repro steps. |
+| `--hold 60` | Keep all test windows open for 60 seconds at the end. Use this time to restart the WM, so that the WM must adopt the existing windows. |
+| `--monitor-only` | Only monitor until Ctrl+C. Use this mode while you run your own application. |
+| `--watch <name>` | Treat a restart of this process as an alert. The WM and the compositor are alerts automatically. |
+| `--skip-repro`, `--skip-avalonia` | Skip a part of the run. |
+| `--avalonia-plain` | The Avalonia application only opens and closes. |
+| `--log <path>` | Write the log to a different file. |
+
+Run `./x11-wm-probe --help` to see all options.
+
+### Exit code
+
+| Code | Meaning |
+|---|---|
+| 0 | No WM change, storm or process restart. |
+| 1 | The tool found a WM change, a storm or a process restart. Read the `ALERT` lines in the log. |
+| 2 | The tool cannot open the X display. |
+
+## Repro steps
+
+| Step | Pattern |
+|---|---|
+| `conventional-window` | Control step: a conventional window. If the WM fails here, the problem is not specific to Avalonia. |
+| `no-wm-hints` | A window without `WM_HINTS`. |
+| `premap-state-messages` | `_NET_WM_STATE` and `_NET_ACTIVE_WINDOW` client messages for windows that are not mapped. |
+| `empty-net-wm-state` | A zero-length `_NET_WM_STATE` property. |
+| `hints-churn` | Many rewrites of `WM_NORMAL_HINTS` and `_MOTIF_WM_HINTS`. |
+| `utf8-in-string-wm-name` | `WM_NAME` of type `STRING` with UTF-8 data. |
+| `big-icon` | A 128x128 `_NET_WM_ICON` (64 KB). |
+| `helper-windows` | Unmapped 1x1 top-level windows without properties. They stay open until the end. |
+| `state-tour` | Maximize, fullscreen and normal requests, which include requests to remove `_NET_WM_STATE_HIDDEN`. |
+| `minimize-restore` | Restore from minimized: the client writes `_NET_WM_STATE` while the window is iconic. |
+| `modal-dialog` | A disabled owner (`WM_HINTS` input=False, fixed size) and a transient dialog that is destroyed while mapped. |
+| `destroy-mapped` | The sync counter is destroyed, then the mapped window is destroyed without an unmap. |
+| `map-destroy-race` | A window is mapped and destroyed at once, 20 times. |
+| `hide-show` | Unmap with a synthetic `UnmapNotify`, then map again. |
+| `override-redirect-popup` | Override-redirect popups that have `WM_PROTOCOLS` and a sync counter. |
+| `sync-without-counter` | `_NET_WM_SYNC_REQUEST` in `WM_PROTOCOLS` without a counter. |
+| `avalonia-like-window` | The full window creation sequence of an Avalonia window. |
+| `client-disconnect` | The client disconnects while its windows are still mapped. This step always runs last. |
+
+## Requirements
+
+- Linux with an X11 session (`DISPLAY` must be set).
+- `libX11.so.6` and `libXext.so.6`.
+- `libXRes.so.1` (optional). It lets the tool find the WM process when the WM does not set `_NET_WM_PID`.

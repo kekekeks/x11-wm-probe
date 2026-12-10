@@ -1,0 +1,326 @@
+using System.Diagnostics;
+
+namespace X11WmProbe;
+
+internal sealed record WmIdentity(nint SelectionOwner, nint CheckWindow, string? Name, int? Pid)
+{
+    public static readonly WmIdentity None = new(0, 0, null, null);
+
+    public bool Present => SelectionOwner != 0 || CheckWindow != 0;
+
+    public bool SameWm(WmIdentity other) =>
+        SelectionOwner == other.SelectionOwner && CheckWindow == other.CheckWindow
+                                               && (Pid == null || other.Pid == null || Pid == other.Pid);
+
+    public override string ToString() => Present
+        ? $"'{Name ?? "?"}' (PID {Pid?.ToString() ?? "?"}, WM_S0 owner 0x{SelectionOwner:x}, " +
+          $"_NET_SUPPORTING_WM_CHECK 0x{CheckWindow:x})"
+        : "no window manager";
+}
+
+/// <summary>
+/// Watches the root window on its own X connection: WM identity changes and PropertyNotify storms.
+/// </summary>
+internal sealed class WmMonitor : IDisposable
+{
+    private readonly ProcessMonitor _processes;
+    private readonly int _stormThreshold;
+    private readonly int _checkStormThreshold;
+    private readonly ManualResetEventSlim _ready = new();
+    private readonly Dictionary<nint, string> _atomNames = new();
+    private readonly Dictionary<nint, int> _atomCounts = new();
+    private readonly object _lock = new();
+    private Thread? _thread;
+    private volatile bool _stop;
+    private nint _d, _root;
+    private nint _checkAtom, _wmNameAtom, _utf8Atom, _pidAtom, _wmSelection, _cmSelection, _supportedAtom;
+    private WmIdentity _current = WmIdentity.None;
+    private bool _identityDirty;
+    private int _generation;
+    private int _changes;
+    private int _changesLoggedThisSecond, _changesSuppressed;
+    private const int ChangesLoggedPerSecond = 5;
+    private int _checkEventsThisSecond, _createsThisSecond, _destroysThisSecond;
+    private bool _inStorm;
+    private int _stormCount;
+    private long _stormEvents;
+    private Stopwatch? _stormDuration;
+
+    public WmMonitor(ProcessMonitor processes, int stormThreshold, int checkStormThreshold)
+    {
+        _processes = processes;
+        _stormThreshold = stormThreshold;
+        _checkStormThreshold = checkStormThreshold;
+    }
+
+    /// <summary>Increments whenever the WM disappears, appears or is replaced.</summary>
+    public int Generation => Volatile.Read(ref _generation);
+
+    public int StormCount => Volatile.Read(ref _stormCount);
+
+    public bool InStorm
+    {
+        get
+        {
+            lock (_lock)
+                return _inStorm;
+        }
+    }
+
+    public WmIdentity Current
+    {
+        get
+        {
+            lock (_lock)
+                return _current;
+        }
+    }
+
+    public bool Start()
+    {
+        _thread = new Thread(Run) { IsBackground = true, Name = "WM monitor" };
+        _thread.Start();
+        _ready.Wait(TimeSpan.FromSeconds(10));
+        return _d != 0;
+    }
+
+    private void Run()
+    {
+        _d = X.XOpenDisplay(null);
+        if (_d == 0)
+        {
+            Log.Alert("monitor", "cannot open the X display. Is DISPLAY set?");
+            _ready.Set();
+            return;
+        }
+        XErrors.Register(_d, "monitor", quiet: true);
+        var screen = X.XDefaultScreen(_d);
+        _root = X.XRootWindow(_d, screen);
+        _checkAtom = Atom("_NET_SUPPORTING_WM_CHECK");
+        _wmNameAtom = Atom("_NET_WM_NAME");
+        _utf8Atom = Atom("UTF8_STRING");
+        _pidAtom = Atom("_NET_WM_PID");
+        _wmSelection = Atom("WM_S" + screen);
+        _cmSelection = Atom("_NET_WM_CM_S" + screen);
+        _supportedAtom = Atom("_NET_SUPPORTED");
+        X.XSelectInput(_d, _root, (nint)(X.PropertyChangeMask | X.SubstructureNotifyMask));
+
+        LogEnvironment(screen);
+        var initial = Query();
+        lock (_lock)
+            _current = initial;
+        if (initial.Present)
+            Log.Info("monitor", $"window manager: {initial}");
+        else
+            Log.Warn("monitor", "no window manager is running");
+        WatchProcesses(initial);
+        var compositor = X.XGetSelectionOwner(_d, _cmSelection);
+        if (compositor != 0 && X.GetClientPid(_d, compositor) is { } cmPid && cmPid != initial.Pid)
+            _processes.WatchPid(cmPid, "compositor");
+        _ready.Set();
+
+        var fd = X.XConnectionNumber(_d);
+        var clock = Stopwatch.StartNew();
+        long nextCheck = 0, nextSecond = 1000;
+        while (!_stop)
+        {
+            while (X.XPending(_d) != 0)
+            {
+                X.XNextEvent(_d, out var ev);
+                Handle(ref ev);
+            }
+            var now = clock.ElapsedMilliseconds;
+            if (_identityDirty || now >= nextCheck)
+            {
+                _identityDirty = false;
+                CheckIdentity();
+                nextCheck = now + 100;
+            }
+            if (now >= nextSecond)
+            {
+                EndSecond();
+                nextSecond += 1000;
+            }
+            X.WaitReadable(fd, 50);
+        }
+        X.XCloseDisplay(_d);
+    }
+
+    private void LogEnvironment(int screen)
+    {
+        Log.Info("monitor", $"DISPLAY={Environment.GetEnvironmentVariable("DISPLAY")}, " +
+                            $"XDG_SESSION_TYPE={Environment.GetEnvironmentVariable("XDG_SESSION_TYPE")}, " +
+                            $"XDG_CURRENT_DESKTOP={Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP")}");
+        Log.Info("monitor", $"X server: {X.PtrToString(X.XServerVendor(_d))} release {X.XVendorRelease(_d)}, " +
+                            $"screen {screen}");
+        var supported = X.GetPropertyLongs(_d, _root, _supportedAtom, X.XA_ATOM);
+        if (supported != null)
+        {
+            var names = supported.Select(AtomName).ToHashSet();
+            Log.Info("monitor", $"_NET_SUPPORTED lists {names.Count} atoms. Relevant: " + string.Join(", ",
+                new[] { "_NET_WM_SYNC_REQUEST", "_NET_WM_STATE_FOCUSED", "_NET_ACTIVE_WINDOW", "_NET_WM_STATE_HIDDEN",
+                        "_NET_FRAME_EXTENTS", "_NET_WM_MOVERESIZE" }
+                    .Select(n => n + (names.Contains(n) ? "=yes" : "=no"))));
+        }
+    }
+
+    private nint Atom(string name) => X.XInternAtom(_d, name, 0);
+
+    private string AtomName(nint atom)
+    {
+        if (_atomNames.TryGetValue(atom, out var name))
+            return name;
+        var ptr = X.XGetAtomName(_d, atom);
+        name = X.PtrToString(ptr) ?? $"atom {atom}";
+        if (ptr != 0)
+            X.XFree(ptr);
+        return _atomNames[atom] = name;
+    }
+
+    private void Handle(ref XEvent ev)
+    {
+        switch (ev.type)
+        {
+            case X.PropertyNotify when ev.window == _root:
+                _atomCounts[ev.property_atom] = _atomCounts.GetValueOrDefault(ev.property_atom) + 1;
+                if (_inStorm)
+                    _stormEvents++;
+                if (ev.property_atom == _checkAtom)
+                {
+                    _checkEventsThisSecond++;
+                    _identityDirty = true;
+                }
+                break;
+            case X.CreateNotify:
+                _createsThisSecond++;
+                break;
+            case X.DestroyNotify:
+                _destroysThisSecond++;
+                var current = Current;
+                if (current.Present && (ev.subwindow == current.CheckWindow || ev.subwindow == current.SelectionOwner))
+                {
+                    if (_changesLoggedThisSecond < ChangesLoggedPerSecond)
+                        Log.Alert("monitor", $"window 0x{ev.subwindow:x} of the window manager was destroyed: " +
+                                             "the WM exited or crashed");
+                    SetIdentity(WmIdentity.None);
+                }
+                break;
+        }
+    }
+
+    private WmIdentity Query()
+    {
+        var owner = X.XGetSelectionOwner(_d, _wmSelection);
+        var check = X.GetPropertyLongs(_d, _root, _checkAtom, X.XA_WINDOW) is [var c, ..] ? c : 0;
+        // EWMH: the check window must point to itself, otherwise the property is stale
+        if (check != 0 && (X.GetPropertyLongs(_d, check, _checkAtom, X.XA_WINDOW) is not [var self, ..] || self != check))
+            check = 0;
+        if (owner == 0 && check == 0)
+            return WmIdentity.None;
+        var name = check != 0 ? X.GetPropertyUtf8(_d, check, _wmNameAtom, _utf8Atom) : null;
+        int? pid = check != 0 && X.GetPropertyLongs(_d, check, _pidAtom, X.XA_CARDINAL) is [var p, ..] ? (int)p : null;
+        pid ??= X.GetClientPid(_d, owner) ?? X.GetClientPid(_d, check);
+        return new WmIdentity(owner, check, name, pid);
+    }
+
+    private void CheckIdentity()
+    {
+        var id = Query();
+        var current = Current;
+        if (!id.SameWm(current))
+            SetIdentity(id);
+    }
+
+    private void SetIdentity(WmIdentity id)
+    {
+        WmIdentity previous;
+        lock (_lock)
+        {
+            previous = _current;
+            _current = id;
+        }
+        Interlocked.Increment(ref _generation);
+        _changes++;
+        if (++_changesLoggedThisSecond > ChangesLoggedPerSecond)
+        {
+            _changesSuppressed++;
+            WatchProcesses(id);
+            return;
+        }
+        if (!id.Present)
+            Log.Alert("monitor", $"window manager is gone (was {previous})");
+        else if (!previous.Present)
+            Log.Alert("monitor", $"window manager (re)appeared: {id}");
+        else
+            Log.Alert("monitor", $"window manager changed: {previous} -> {id}");
+
+        if (previous.Pid is { } oldPid && oldPid != id.Pid)
+            Log.Info("monitor", ProcessMonitor.IsAlive(oldPid)
+                ? $"previous WM process {oldPid} is still alive"
+                : $"previous WM process {oldPid} is gone (it exited or crashed)");
+        WatchProcesses(id);
+    }
+
+    private void WatchProcesses(WmIdentity id)
+    {
+        if (id.Pid is { } pid)
+            _processes.WatchPid(pid, "window manager");
+    }
+
+    private void EndSecond()
+    {
+        var hot = _atomCounts.Where(a => a.Value >= _stormThreshold).ToList();
+        var checkStorm = _checkEventsThisSecond >= _checkStormThreshold;
+        if (hot.Count > 0 || checkStorm)
+        {
+            var top = string.Join(", ", _atomCounts.OrderByDescending(a => a.Value).Take(5)
+                .Select(a => $"{AtomName(a.Key)}={a.Value}"));
+            var details = $"PropertyNotify per second on the root window: {top}; " +
+                          $"top-level CreateNotify={_createsThisSecond}, DestroyNotify={_destroysThisSecond}";
+            lock (_lock)
+            {
+                if (!_inStorm)
+                {
+                    _inStorm = true;
+                    _stormEvents = _atomCounts.Values.Sum();
+                    _stormDuration = Stopwatch.StartNew();
+                    Interlocked.Increment(ref _stormCount);
+                    Log.Alert("monitor", "PropertyNotify storm started. " + details);
+                }
+                else
+                    Log.Warn("monitor", $"storm continues ({_stormDuration!.Elapsed.TotalSeconds:0} s). " + details);
+            }
+        }
+        else
+        {
+            lock (_lock)
+            {
+                if (_inStorm)
+                {
+                    _inStorm = false;
+                    Log.Ok("monitor", $"storm ended after {_stormDuration!.Elapsed.TotalSeconds:0.0} s, " +
+                                      $"{_stormEvents} root PropertyNotify events in total");
+                }
+            }
+        }
+        if (_changesSuppressed > 0)
+            Log.Alert("monitor", $"{_changesSuppressed} more window manager changes in the last second (not logged " +
+                                 $"one by one). Last state: {Current}");
+        _changesLoggedThisSecond = _changesSuppressed = 0;
+        _atomCounts.Clear();
+        _checkEventsThisSecond = _createsThisSecond = _destroysThisSecond = 0;
+    }
+
+    public IEnumerable<string> Summary() => new[]
+    {
+        $"window manager changes seen: {_changes}",
+        $"PropertyNotify storms seen: {StormCount}",
+        $"window manager now: {Current}"
+    };
+
+    public void Dispose()
+    {
+        _stop = true;
+        _thread?.Join(TimeSpan.FromSeconds(5));
+    }
+}
