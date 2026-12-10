@@ -36,14 +36,18 @@ internal sealed class Repro : IDisposable
     private readonly nint _argbColormap;
     private readonly List<string> _failedSteps = new();
     private bool _closed;
+    private readonly bool _keepWindows;
+    private readonly List<nint> _createdThisStep = new();
 
     public IReadOnlyList<string> FailedSteps => _failedSteps;
     public bool Opened => _d != 0;
 
-    public Repro(WmMonitor monitor, int settleMs)
+    /// <param name="keepWindows">Keep the windows of each step open until the end, for a WM restart by hand.</param>
+    public Repro(WmMonitor monitor, int settleMs, bool keepWindows)
     {
         _monitor = monitor;
         _settleMs = settleMs;
+        _keepWindows = keepWindows;
         _d = X.XOpenDisplay(null);
         if (_d == 0)
             return;
@@ -140,6 +144,7 @@ internal sealed class Repro : IDisposable
             var generation = _monitor.Generation;
             var storms = _monitor.StormCount;
             var errors = XErrors.Count(_d);
+            _createdThisStep.Clear();
             try
             {
                 step.Run();
@@ -150,6 +155,8 @@ internal sealed class Repro : IDisposable
                 Log.Warn("repro", $"step threw: {e}");
             }
             Pump(_settleMs);
+            if (!_keepWindows)
+                CloseStepWindows();
             X.XSync(_d, 0);
             var newErrors = XErrors.Count(_d) - errors;
             if (newErrors > 0)
@@ -164,6 +171,29 @@ internal sealed class Repro : IDisposable
             else
                 Log.Ok("repro", $"step '{step.Id}': the window manager survived ({_monitor.Current.Name ?? "?"})");
         }
+    }
+
+    /// <summary>Closes the windows the step left open, the conventional way: unmap, then destroy.</summary>
+    private void CloseStepWindows()
+    {
+        var open = _createdThisStep.Where(_windows.ContainsKey).ToList();
+        if (open.Count == 0)
+            return;
+        Log.Info("repro", $"closing {open.Count} window(s) of this step: unmap, then destroy");
+        foreach (var w in open)
+            X.XUnmapWindow(_d, w);
+        X.XFlush(_d);
+        Pump(300);
+        foreach (var w in open)
+        {
+            if (!_windows.Remove(w, out var tw))
+                continue;
+            X.XDestroyWindow(_d, w);
+            if (tw.Counter != 0)
+                X.XSyncDestroyCounter(_d, tw.Counter);
+        }
+        X.XFlush(_d);
+        Pump(500);
     }
 
     private void WaitForWmToSettle()
@@ -201,9 +231,14 @@ internal sealed class Repro : IDisposable
     public void DisconnectWithMappedWindows()
     {
         Log.Section("repro step 'client-disconnect'");
+        var generation = _monitor.Generation;
+        if (_windows.Count == 0)
+        {
+            Map(CreateAvaloniaLike("disconnect", "Disconnect with mapped window"));
+            Pump(_settleMs);
+        }
         Log.Info("repro", $"closing the X connection with {_windows.Count} windows and {_helperWindows.Count} " +
                           "helper windows still alive. The server destroys them.");
-        var generation = _monitor.Generation;
         X.XCloseDisplay(_d);
         _closed = true;
         _windows.Clear();
@@ -372,6 +407,7 @@ internal sealed class Repro : IDisposable
         else
             handle = X.XCreateWindow(_d, _root, 10, 10, width, height, 0, 0, 1, 0, mask, ref attrs);
         _windows[handle] = new TestWindow { Name = name, Handle = handle, Width = width, Height = height };
+        _createdThisStep.Add(handle);
         Log.Info("repro", $"created '{name}' as 0x{handle:x}");
         return handle;
     }

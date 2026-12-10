@@ -31,7 +31,7 @@ Log.Info("probe", $"arguments: {string.Join(' ', args)}");
 if (options.ListSteps)
 {
     using var dummy = new ProcessMonitor();
-    foreach (var step in new Repro(new WmMonitor(dummy, 0, 0), 0).CreateSteps())
+    foreach (var step in new Repro(new WmMonitor(dummy, 0, 0), 0, false).CreateSteps())
         Log.Info("probe", $"{step.Id}: {step.Description}");
     return 0;
 }
@@ -42,7 +42,7 @@ processes.Start();
 foreach (var name in options.WatchNames)
     processes.WatchName(name, "requested with --watch");
 
-using var monitor = new WmMonitor(processes, options.StormThreshold, options.CheckStormThreshold);
+using var monitor = new WmMonitor(processes, options.BusyThreshold, options.CheckStormThreshold);
 Log.Section("monitor");
 if (!monitor.Start())
     return 2;
@@ -50,7 +50,7 @@ if (!monitor.Start())
 Log.Info("probe", $"observing the idle desktop for {options.BaselineSeconds} s before the tests");
 Thread.Sleep(options.BaselineSeconds * 1000);
 if (monitor.InStorm || monitor.StormCount > 0)
-    Log.Warn("probe", "there is already a storm before the tests. The window manager may be crash-looping " +
+    Log.Warn("probe", "there is already a WM restart storm before the tests. The window manager may be crash-looping " +
                       "because of another client. The test results can be wrong.");
 
 var failedSteps = new List<string>();
@@ -69,7 +69,7 @@ else
 {
     if (!options.SkipRepro)
     {
-        using var repro = new Repro(monitor, options.SettleMs);
+        using var repro = new Repro(monitor, options.SettleMs, keepWindows: options.HoldSeconds > 0);
         if (!repro.Opened)
             Log.Alert("repro", "cannot open the X display");
         else
@@ -122,7 +122,7 @@ internal sealed class Options
     public int SettleMs = 1500;
     public int HoldSeconds;
     public int BaselineSeconds = 3;
-    public int StormThreshold = 100;
+    public int BusyThreshold = 100;
     public int CheckStormThreshold = 3;
     public int AvaloniaTimeoutSeconds = 60;
     public bool SkipRepro, SkipAvalonia, AvaloniaPlain, MonitorOnly, ListSteps, ShowHelp;
@@ -139,11 +139,13 @@ internal sealed class Options
           --steps <a,b,...>        Run only these repro steps (see --list-steps)
           --list-steps             Print the repro steps and exit
           --settle <ms>            Wait time after each step (default 1500)
-          --hold <seconds>         Keep all repro windows alive at the end, to restart the WM by hand
+          --hold <seconds>         Keep the windows of all repro steps open (normally each step closes its
+                                   windows), then wait this long at the end, to restart the WM by hand
           --baseline <seconds>     Observe the idle desktop before the tests (default 3)
-          --storm-threshold <n>    PropertyNotify per second for one root atom that counts as a storm (default 100)
-          --check-storm-threshold <n>
-                                   _NET_SUPPORTING_WM_CHECK changes per second that count as a storm (default 3)
+          --storm-threshold <n>    _NET_SUPPORTING_WM_CHECK changes per second that count as a WM restart
+                                   storm (default 3)
+          --busy-threshold <n>     PropertyNotify per second for one other root atom that is logged as a busy
+                                   root window, which is not a failure (default 100)
           --skip-repro             Do not run the Xlib repro steps
           --skip-avalonia          Do not run the Avalonia hello world
           --avalonia-plain         Avalonia hello world only opens and closes, no window state tour
@@ -151,7 +153,7 @@ internal sealed class Options
           --monitor-only           Only monitor the WM, processes and storms until Ctrl+C
           --help                   Show this text
 
-        Exit code: 0 = no problems, 1 = a WM crash, restart, storm or process restart was seen.
+        Exit code: 0 = no problems, 1 = a WM crash, WM restart storm or process restart was seen.
         """;
 
     public static Options Parse(string[] args)
@@ -175,8 +177,8 @@ internal sealed class Options
                 case "--settle": o.SettleMs = Int(); break;
                 case "--hold": o.HoldSeconds = Int(); break;
                 case "--baseline": o.BaselineSeconds = Int(); break;
-                case "--storm-threshold": o.StormThreshold = Int(); break;
-                case "--check-storm-threshold": o.CheckStormThreshold = Int(); break;
+                case "--storm-threshold": o.CheckStormThreshold = Int(); break;
+                case "--busy-threshold": o.BusyThreshold = Int(); break;
                 case "--skip-repro": o.SkipRepro = true; break;
                 case "--skip-avalonia": o.SkipAvalonia = true; break;
                 case "--avalonia-plain": o.AvaloniaPlain = true; break;

@@ -24,7 +24,9 @@ internal sealed record WmIdentity(nint SelectionOwner, nint CheckWindow, string?
 internal sealed class WmMonitor : IDisposable
 {
     private readonly ProcessMonitor _processes;
-    private readonly int _stormThreshold;
+    private readonly int _busyThreshold;
+    private readonly Dictionary<string, int> _busyPeaks = new();
+    private int _busySeconds;
     private readonly int _checkStormThreshold;
     private readonly ManualResetEventSlim _ready = new();
     private readonly Dictionary<nint, string> _atomNames = new();
@@ -46,10 +48,10 @@ internal sealed class WmMonitor : IDisposable
     private long _stormEvents;
     private Stopwatch? _stormDuration;
 
-    public WmMonitor(ProcessMonitor processes, int stormThreshold, int checkStormThreshold)
+    public WmMonitor(ProcessMonitor processes, int busyThreshold, int checkStormThreshold)
     {
         _processes = processes;
-        _stormThreshold = stormThreshold;
+        _busyThreshold = busyThreshold;
         _checkStormThreshold = checkStormThreshold;
     }
 
@@ -269,14 +271,15 @@ internal sealed class WmMonitor : IDisposable
 
     private void EndSecond()
     {
-        var hot = _atomCounts.Where(a => a.Value >= _stormThreshold).ToList();
-        var checkStorm = _checkEventsThisSecond >= _checkStormThreshold;
-        if (hot.Count > 0 || checkStorm)
+        var top = string.Join(", ", _atomCounts.OrderByDescending(a => a.Value).Take(5)
+            .Select(a => $"{AtomName(a.Key)}={a.Value}"));
+        var details = $"PropertyNotify per second on the root window: {top}; " +
+                      $"top-level CreateNotify={_createsThisSecond}, DestroyNotify={_destroysThisSecond}";
+
+        // Only a WM that keeps announcing itself again is a storm. High rates of other root properties are
+        // normal bookkeeping of a busy WM or panel (client lists, active window) and only get noted.
+        if (_checkEventsThisSecond >= _checkStormThreshold)
         {
-            var top = string.Join(", ", _atomCounts.OrderByDescending(a => a.Value).Take(5)
-                .Select(a => $"{AtomName(a.Key)}={a.Value}"));
-            var details = $"PropertyNotify per second on the root window: {top}; " +
-                          $"top-level CreateNotify={_createsThisSecond}, DestroyNotify={_destroysThisSecond}";
             lock (_lock)
             {
                 if (!_inStorm)
@@ -285,10 +288,12 @@ internal sealed class WmMonitor : IDisposable
                     _stormEvents = _atomCounts.Values.Sum();
                     _stormDuration = Stopwatch.StartNew();
                     Interlocked.Increment(ref _stormCount);
-                    Log.Alert("monitor", "PropertyNotify storm started. " + details);
+                    Log.Alert("monitor", $"WM restart storm started: _NET_SUPPORTING_WM_CHECK changed " +
+                                         $"{_checkEventsThisSecond} times in one second. " + details);
                 }
                 else
-                    Log.Warn("monitor", $"storm continues ({_stormDuration!.Elapsed.TotalSeconds:0} s). " + details);
+                    Log.Warn("monitor", $"WM restart storm continues ({_stormDuration!.Elapsed.TotalSeconds:0} s). " +
+                                        details);
             }
         }
         else
@@ -298,9 +303,20 @@ internal sealed class WmMonitor : IDisposable
                 if (_inStorm)
                 {
                     _inStorm = false;
-                    Log.Ok("monitor", $"storm ended after {_stormDuration!.Elapsed.TotalSeconds:0.0} s, " +
+                    Log.Ok("monitor", $"WM restart storm ended after {_stormDuration!.Elapsed.TotalSeconds:0.0} s, " +
                                       $"{_stormEvents} root PropertyNotify events in total");
                 }
+            }
+            var busy = _atomCounts.Where(a => a.Key != _checkAtom && a.Value >= _busyThreshold).ToList();
+            if (busy.Count > 0)
+            {
+                _busySeconds++;
+                foreach (var (atom, count) in busy)
+                {
+                    var name = AtomName(atom);
+                    _busyPeaks[name] = Math.Max(_busyPeaks.GetValueOrDefault(name), count);
+                }
+                Log.Info("monitor", "busy root window (normal for a busy WM, not a failure). " + details);
             }
         }
         if (_changesSuppressed > 0)
@@ -314,7 +330,12 @@ internal sealed class WmMonitor : IDisposable
     public IEnumerable<string> Summary() => new[]
     {
         $"window manager changes seen: {_changes}",
-        $"PropertyNotify storms seen: {StormCount}",
+        $"WM restart storms (>= {_checkStormThreshold} _NET_SUPPORTING_WM_CHECK changes per second): {StormCount}",
+        $"seconds with a busy root window (>= {_busyThreshold} PropertyNotify per second for one other atom, " +
+        $"not a failure): {_busySeconds}" + (_busyPeaks.Count == 0
+            ? ""
+            : ", peaks: " + string.Join(", ", _busyPeaks.OrderByDescending(p => p.Value)
+                .Select(p => $"{p.Key}={p.Value}/s"))),
         $"window manager now: {Current}"
     };
 

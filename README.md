@@ -7,9 +7,10 @@ The tool has four parts:
 
 1. **Monitor.** A separate X connection watches the root window. It reports:
    - when the WM disappears, appears or is replaced (`WM_S0` selection owner and `_NET_SUPPORTING_WM_CHECK`),
-   - `PropertyNotify` storms, with the atoms that cause them,
+   - WM restart storms: 3 or more `_NET_SUPPORTING_WM_CHECK` changes per second, which is what a crash-looping WM causes,
+   - busy root window: 100 or more `PropertyNotify` events per second for one other atom. A busy WM or panel can cause this (client lists, active window), so it is only a note, not a failure,
    - processes of the current user that exit and start again with the same command line (a restart or a crash loop).
-2. **Repro.** A plain Xlib client (no toolkit) does the patterns one at a time. After each step, the tool checks whether the WM is still the same process.
+2. **Repro.** A plain Xlib client (no toolkit) does the patterns one at a time. Each step closes its windows when it ends (unmap, then destroy). After each step, the tool checks whether the WM is still the same process.
 3. **Avalonia check.** As a final check, the tool starts an Avalonia "Hello, World!" application in a child process. The application maximizes, goes fullscreen, minimizes, restores, shows a modal dialog, hides and shows again. The tool also reports if the UI thread of the application gets blocked.
 4. **Log.** All output goes to the console and to a log file.
 
@@ -44,6 +45,8 @@ Run the tool in the X11 session that has the problem:
 
 The full run takes about 2 minutes. During the run, test windows open and close. Do not use the desktop during the run.
 
+Some invisible 1x1 helper windows stay until the end of the run, because they are part of the test.
+
 When the run is complete, send the log file (`x11-wm-probe-<time>.log` in the current directory) to the Avalonia team.
 
 ### Useful options
@@ -52,11 +55,13 @@ When the run is complete, send the log file (`x11-wm-probe-<time>.log` in the cu
 |---|---|
 | `--list-steps` | Show the repro steps. |
 | `--steps a,b` | Run only the given repro steps. |
-| `--hold 60` | Keep all test windows open for 60 seconds at the end. Use this time to restart the WM, so that the WM must adopt the existing windows. |
+| `--hold 60` | Keep the windows of all steps open, and wait 60 seconds at the end. Use this time to restart the WM, so that the WM must adopt the existing windows. |
 | `--monitor-only` | Only monitor until Ctrl+C. Use this mode while you run your own application. |
 | `--watch <name>` | Treat a restart of this process as an alert. The WM and the compositor are alerts automatically. |
 | `--skip-repro`, `--skip-avalonia` | Skip a part of the run. |
 | `--avalonia-plain` | The Avalonia application only opens and closes. |
+| `--storm-threshold <n>` | `_NET_SUPPORTING_WM_CHECK` changes per second that count as a WM restart storm (default 3). |
+| `--busy-threshold <n>` | `PropertyNotify` events per second for one other atom that the log notes as a busy root window (default 100). |
 | `--log <path>` | Write the log to a different file. |
 
 Run `./x11-wm-probe --help` to see all options.
@@ -66,7 +71,7 @@ Run `./x11-wm-probe --help` to see all options.
 | Code | Meaning |
 |---|---|
 | 0 | No WM change, storm or process restart. |
-| 1 | The tool found a WM change, a storm or a process restart. Read the `ALERT` lines in the log. |
+| 1 | The tool found a WM change, a WM restart storm or a process restart. Read the `ALERT` lines in the log. |
 | 2 | The tool cannot open the X display. |
 
 ## Repro steps
@@ -90,7 +95,7 @@ Run `./x11-wm-probe --help` to see all options.
 | `override-redirect-popup` | Override-redirect popups that have `WM_PROTOCOLS` and a sync counter. |
 | `sync-without-counter` | `_NET_WM_SYNC_REQUEST` in `WM_PROTOCOLS` without a counter. |
 | `avalonia-like-window` | The full window creation sequence of an Avalonia window. |
-| `client-disconnect` | The client disconnects while its windows are still mapped. This step always runs last. |
+| `client-disconnect` | The client disconnects while a window is still mapped. This step always runs last. |
 
 ## Requirements
 
