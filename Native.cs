@@ -291,6 +291,17 @@ internal static unsafe class X
         }
     }
 
+    /// <summary>Reads a property of any type and drops the data. Returns false if it does not exist.</summary>
+    public static bool ReadProperty(nint display, nint window, nint property)
+    {
+        if (XGetWindowProperty(display, window, property, 0, 0x7fffffff, 0, 0, out var type, out _, out _, out _,
+                out var prop) != 0)
+            return false;
+        if (prop != 0)
+            XFree(prop);
+        return type != 0;
+    }
+
     public static string? PtrToString(nint ptr) => ptr == 0 ? null : Marshal.PtrToStringUTF8(ptr);
 
     public static bool WaitReadable(int fd, int timeoutMs)

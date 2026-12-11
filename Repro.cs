@@ -35,6 +35,11 @@ internal sealed class Repro : IDisposable
     private readonly bool _hasArgb;
     private readonly nint _argbColormap;
     private readonly List<string> _failedSteps = new();
+    private readonly List<string> _findings = new();
+
+    /// <summary>_NET_SUPPORTING_WM_CHECK notifications per second while the desktop was idle.</summary>
+    public double BaselineCheckRate { get; set; }
+    public IReadOnlyList<string> Findings => _findings;
     private bool _closed;
     private readonly bool _keepWindows;
     private readonly List<nint> _createdThisStep = new();
@@ -78,6 +83,11 @@ internal sealed class Repro : IDisposable
 
     public List<ReproStep> CreateSteps() => new()
     {
+        new("property-read-feedback",
+            "Reads each window manager property 20 times and counts the _NET_SUPPORTING_WM_CHECK notifications " +
+            "that the reads cause. A server that rewrites the property when it is read sends a client that " +
+            "re-reads it on each notification into an endless loop.",
+            StepReadFeedback),
         new("conventional-window",
             "Control: a conventional window (WM_HINTS set, no pre-map messages, one write per property).",
             StepConventional),
@@ -144,6 +154,8 @@ internal sealed class Repro : IDisposable
             var generation = _monitor.Generation;
             var storms = _monitor.StormCount;
             var errors = XErrors.Count(_d);
+            var checkEvents = _monitor.CheckEventsTotal;
+            var clock = Stopwatch.StartNew();
             _createdThisStep.Clear();
             try
             {
@@ -158,6 +170,7 @@ internal sealed class Repro : IDisposable
             if (!_keepWindows)
                 CloseStepWindows();
             X.XSync(_d, 0);
+            ReportCheckRewrites(_monitor.CheckEventsTotal - checkEvents, clock.Elapsed.TotalSeconds);
             var newErrors = XErrors.Count(_d) - errors;
             if (newErrors > 0)
                 Log.Info("repro", $"the step caused {newErrors} X errors on the repro connection");
@@ -170,6 +183,68 @@ internal sealed class Repro : IDisposable
             }
             else
                 Log.Ok("repro", $"step '{step.Id}': the window manager survived ({_monitor.Current.Name ?? "?"})");
+        }
+    }
+
+    private void ReportCheckRewrites(long count, double seconds)
+    {
+        if (count == 0)
+            return;
+        var rate = count / seconds;
+        var message = $"the server sent {count} _NET_SUPPORTING_WM_CHECK notifications during this step " +
+                      $"({rate:0.0}/s, idle rate {BaselineCheckRate:0.0}/s)";
+        if (rate > Math.Max(10, BaselineCheckRate * 3))
+            Log.Warn("repro", message + ". This step makes the WM rewrite the property.");
+        else
+            Log.Info("repro", message);
+    }
+
+    private void StepReadFeedback()
+    {
+        var check = _monitor.Current.CheckWindow;
+        var targets = new List<(string Label, nint Window, string Property)>
+        {
+            ("root", _root, "_NET_SUPPORTING_WM_CHECK"),
+            ("root", _root, "_NET_SUPPORTED"),
+            ("root", _root, "_NET_ACTIVE_WINDOW"),
+            ("root", _root, "_NET_WORKAREA"),
+            ("root", _root, "_NET_CLIENT_LIST"),
+        };
+        if (check != 0)
+        {
+            targets.Insert(1, ("check window", check, "_NET_SUPPORTING_WM_CHECK"));
+            targets.Insert(2, ("check window", check, "_NET_WM_NAME"));
+        }
+        else
+            Log.Warn("repro", "no _NET_SUPPORTING_WM_CHECK window is known, only root properties are read");
+
+        const int reads = 20;
+        foreach (var (label, window, property) in targets)
+        {
+            Pump(300);
+            var idleStart = _monitor.CheckEventsTotal;
+            Pump(500);
+            var idlePerSecond = (_monitor.CheckEventsTotal - idleStart) * 2.0;
+
+            var before = _monitor.CheckEventsTotal;
+            var clock = Stopwatch.StartNew();
+            var exists = true;
+            for (var i = 0; i < reads; i++)
+                exists &= X.ReadProperty(_d, window, A(property));
+            Pump(400);
+            var count = _monitor.CheckEventsTotal - before;
+            var perRead = Math.Max(0, count - idlePerSecond * clock.Elapsed.TotalSeconds) / reads;
+            var message = $"reading {property} on the {label} {reads} times: {count} _NET_SUPPORTING_WM_CHECK " +
+                          $"notifications, {perRead:0.00} per read{(exists ? "" : " (the property does not exist)")}";
+            if (perRead >= 0.5)
+            {
+                Log.Alert("repro", message + ". Reading this property makes the server rewrite " +
+                                   "_NET_SUPPORTING_WM_CHECK.");
+                _findings.Add($"reading {property} on the {label} causes {perRead:0.0} _NET_SUPPORTING_WM_CHECK " +
+                              "notifications per read");
+            }
+            else
+                Log.Ok("repro", message);
         }
     }
 

@@ -42,7 +42,12 @@ internal sealed class WmMonitor : IDisposable
     private int _changes;
     private int _changesLoggedThisSecond, _changesSuppressed;
     private const int ChangesLoggedPerSecond = 5;
-    private int _checkEventsThisSecond, _createsThisSecond, _destroysThisSecond;
+    private int _checkEventsThisSecond, _createsThisSecond, _destroysThisSecond, _identityChangesThisSecond;
+    private long _checkEventsTotal;
+    private bool _inRewriteStorm;
+    private int _rewriteSeconds, _rewritePeak;
+    private long _rewriteEvents;
+    private Stopwatch? _rewriteDuration;
     private bool _inStorm;
     private int _stormCount;
     private long _stormEvents;
@@ -59,6 +64,12 @@ internal sealed class WmMonitor : IDisposable
     public int Generation => Volatile.Read(ref _generation);
 
     public int StormCount => Volatile.Read(ref _stormCount);
+
+    /// <summary>All _NET_SUPPORTING_WM_CHECK PropertyNotify events on the root window so far.</summary>
+    public long CheckEventsTotal => Interlocked.Read(ref _checkEventsTotal);
+
+    /// <summary>Seconds in which the WM rewrote _NET_SUPPORTING_WM_CHECK often without being replaced.</summary>
+    public int RewriteSeconds => Volatile.Read(ref _rewriteSeconds);
 
     public bool InStorm
     {
@@ -111,6 +122,7 @@ internal sealed class WmMonitor : IDisposable
         var initial = Query();
         lock (_lock)
             _current = initial;
+        SelectCheckWindow(initial);
         if (initial.Present)
             Log.Info("monitor", $"window manager: {initial}");
         else
@@ -123,7 +135,7 @@ internal sealed class WmMonitor : IDisposable
 
         var fd = X.XConnectionNumber(_d);
         var clock = Stopwatch.StartNew();
-        long nextCheck = 0, nextSecond = 1000;
+        long nextOwnerCheck = 0, nextQuery = 0, nextSecond = 1000;
         while (!_stop)
         {
             while (X.XPending(_d) != 0)
@@ -132,11 +144,19 @@ internal sealed class WmMonitor : IDisposable
                 Handle(ref ev);
             }
             var now = clock.ElapsedMilliseconds;
-            if (_identityDirty || now >= nextCheck)
+            // The WM properties are read only when something says the WM changed: some X servers (OpenText ETX)
+            // rewrite _NET_SUPPORTING_WM_CHECK whenever it is read, so reading it on every notification loops.
+            if (now >= nextOwnerCheck)
+            {
+                if (X.XGetSelectionOwner(_d, _wmSelection) != Current.SelectionOwner)
+                    _identityDirty = true;
+                nextOwnerCheck = now + 100;
+            }
+            if (_identityDirty && now >= nextQuery)
             {
                 _identityDirty = false;
                 CheckIdentity();
-                nextCheck = now + 100;
+                nextQuery = now + 100;
             }
             if (now >= nextSecond)
             {
@@ -190,7 +210,11 @@ internal sealed class WmMonitor : IDisposable
                 if (ev.property_atom == _checkAtom)
                 {
                     _checkEventsThisSecond++;
-                    _identityDirty = true;
+                    Interlocked.Increment(ref _checkEventsTotal);
+                    // A notification only matters when no WM is known. A WM that is replaced or crashes
+                    // destroys its check window, and that is handled below.
+                    if (!Current.Present)
+                        _identityDirty = true;
                 }
                 break;
             case X.CreateNotify:
@@ -205,6 +229,7 @@ internal sealed class WmMonitor : IDisposable
                         Log.Alert("monitor", $"window 0x{ev.subwindow:x} of the window manager was destroyed: " +
                                              "the WM exited or crashed");
                     SetIdentity(WmIdentity.None);
+                    _identityDirty = true;
                 }
                 break;
         }
@@ -243,6 +268,8 @@ internal sealed class WmMonitor : IDisposable
         }
         Interlocked.Increment(ref _generation);
         _changes++;
+        _identityChangesThisSecond++;
+        SelectCheckWindow(id);
         if (++_changesLoggedThisSecond > ChangesLoggedPerSecond)
         {
             _changesSuppressed++;
@@ -263,6 +290,13 @@ internal sealed class WmMonitor : IDisposable
         WatchProcesses(id);
     }
 
+    /// <summary>Gets DestroyNotify for the check window even when it is not a child of the root window.</summary>
+    private void SelectCheckWindow(WmIdentity id)
+    {
+        if (id.CheckWindow != 0)
+            X.XSelectInput(_d, id.CheckWindow, (nint)X.StructureNotifyMask);
+    }
+
     private void WatchProcesses(WmIdentity id)
     {
         if (id.Pid is { } pid)
@@ -276,9 +310,13 @@ internal sealed class WmMonitor : IDisposable
         var details = $"PropertyNotify per second on the root window: {top}; " +
                       $"top-level CreateNotify={_createsThisSecond}, DestroyNotify={_destroysThisSecond}";
 
-        // Only a WM that keeps announcing itself again is a storm. High rates of other root properties are
+        // A restart storm needs the WM to really go away and come back. High rates of other root properties are
         // normal bookkeeping of a busy WM or panel (client lists, active window) and only get noted.
-        if (_checkEventsThisSecond >= _checkStormThreshold)
+        var restartStorm = _identityChangesThisSecond >= 2
+                           || (_checkEventsThisSecond >= _checkStormThreshold && _identityChangesThisSecond >= 1);
+        var rewriteStorm = !restartStorm && _checkEventsThisSecond >= _checkStormThreshold;
+        UpdateRewriteStorm(rewriteStorm, details);
+        if (restartStorm)
         {
             lock (_lock)
             {
@@ -288,8 +326,8 @@ internal sealed class WmMonitor : IDisposable
                     _stormEvents = _atomCounts.Values.Sum();
                     _stormDuration = Stopwatch.StartNew();
                     Interlocked.Increment(ref _stormCount);
-                    Log.Alert("monitor", $"WM restart storm started: _NET_SUPPORTING_WM_CHECK changed " +
-                                         $"{_checkEventsThisSecond} times in one second. " + details);
+                    Log.Alert("monitor", $"WM restart storm started: the window manager changed " +
+                                         $"{_identityChangesThisSecond} times in one second. " + details);
                 }
                 else
                     Log.Warn("monitor", $"WM restart storm continues ({_stormDuration!.Elapsed.TotalSeconds:0} s). " +
@@ -308,6 +346,7 @@ internal sealed class WmMonitor : IDisposable
                 }
             }
             var busy = _atomCounts.Where(a => a.Key != _checkAtom && a.Value >= _busyThreshold).ToList();
+            // The rewrite storm is reported on its own
             if (busy.Count > 0)
             {
                 _busySeconds++;
@@ -324,13 +363,42 @@ internal sealed class WmMonitor : IDisposable
                                  $"one by one). Last state: {Current}");
         _changesLoggedThisSecond = _changesSuppressed = 0;
         _atomCounts.Clear();
-        _checkEventsThisSecond = _createsThisSecond = _destroysThisSecond = 0;
+        _checkEventsThisSecond = _createsThisSecond = _destroysThisSecond = _identityChangesThisSecond = 0;
+    }
+
+    private void UpdateRewriteStorm(bool active, string details)
+    {
+        if (active)
+        {
+            _rewriteSeconds++;
+            _rewritePeak = Math.Max(_rewritePeak, _checkEventsThisSecond);
+            _rewriteEvents += _checkEventsThisSecond;
+            if (!_inRewriteStorm)
+            {
+                _inRewriteStorm = true;
+                _rewriteDuration = Stopwatch.StartNew();
+                Log.Alert("monitor", $"the window manager rewrites _NET_SUPPORTING_WM_CHECK ({_checkEventsThisSecond} " +
+                                     $"times in one second), but it is still the same WM. A client that re-reads the WM " +
+                                     $"properties on every notification gets flooded. " + details);
+            }
+            else if (_rewriteSeconds % 10 == 0)
+                Log.Warn("monitor", $"_NET_SUPPORTING_WM_CHECK rewrites continue " +
+                                    $"({_rewriteDuration!.Elapsed.TotalSeconds:0} s). " + details);
+        }
+        else if (_inRewriteStorm)
+        {
+            _inRewriteStorm = false;
+            Log.Info("monitor", $"_NET_SUPPORTING_WM_CHECK rewrites stopped after " +
+                                $"{_rewriteDuration!.Elapsed.TotalSeconds:0} s");
+        }
     }
 
     public IEnumerable<string> Summary() => new[]
     {
         $"window manager changes seen: {_changes}",
-        $"WM restart storms (>= {_checkStormThreshold} _NET_SUPPORTING_WM_CHECK changes per second): {StormCount}",
+        $"WM restart storms (the WM went away and came back repeatedly): {StormCount}",
+        $"seconds with >= {_checkStormThreshold} _NET_SUPPORTING_WM_CHECK rewrites by the same WM: {_rewriteSeconds}" +
+        (_rewriteSeconds > 0 ? $", peak {_rewritePeak}/s, {_rewriteEvents} rewrites in total" : ""),
         $"seconds with a busy root window (>= {_busyThreshold} PropertyNotify per second for one other atom, " +
         $"not a failure): {_busySeconds}" + (_busyPeaks.Count == 0
             ? ""

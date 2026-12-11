@@ -238,12 +238,15 @@ internal sealed class ProcessMonitor : IDisposable
             {
                 var before = group.Select(p => p.Pid).ToHashSet();
                 var after = now[group.Key].Select(p => p.Pid).ToHashSet();
-                if (before.SetEquals(after))
+                // Extra instances that started next to the old ones are not restarts
+                var lost = before.Except(after).ToList();
+                if (lost.Count == 0)
                     continue;
+                var replacements = after.Except(before).ToList();
                 var comm = group.First().Comm;
-                lines.Add(after.Count == 0
-                    ? $"gone: '{comm}' PID {string.Join(", ", before)}: {Truncate(group.Key)}"
-                    : $"PID changed: '{comm}' {string.Join(", ", before)} -> {string.Join(", ", after)}: " +
+                lines.Add(replacements.Count == 0
+                    ? $"gone: '{comm}' PID {string.Join(", ", lost)}: {Truncate(group.Key)}"
+                    : $"PID changed: '{comm}' {string.Join(", ", lost)} -> {string.Join(", ", replacements)}: " +
                       Truncate(group.Key));
             }
             foreach (var (cmd, h) in _history.Where(h => h.Value.Restarts > 0))

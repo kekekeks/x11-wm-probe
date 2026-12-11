@@ -36,6 +36,8 @@ internal static class AvaloniaStage
 
         var generation = monitor.Generation;
         var storms = monitor.StormCount;
+        var checkEvents = monitor.CheckEventsTotal;
+        var clock = Stopwatch.StartNew();
         using var child = Process.Start(psi)!;
         Log.Info("avalonia", $"started the child process, PID {child.Id}");
         child.OutputDataReceived += (_, e) =>
@@ -66,6 +68,18 @@ internal static class AvaloniaStage
         }
         else if (ok)
             Log.Ok("avalonia", "the Avalonia app finished normally");
+
+        var rewrites = monitor.CheckEventsTotal - checkEvents;
+        var rate = rewrites / clock.Elapsed.TotalSeconds;
+        var rewriteMessage = $"the server sent {rewrites} _NET_SUPPORTING_WM_CHECK notifications while the Avalonia " +
+                             $"app ran ({rate:0.0}/s)";
+        if (rate > 100)
+        {
+            Log.Alert("avalonia", rewriteMessage + ". The app and the server are in a feedback loop.");
+            ok = false;
+        }
+        else
+            Log.Info("avalonia", rewriteMessage);
 
         Thread.Sleep(1000);
         if (monitor.Generation != generation || monitor.StormCount != storms || monitor.InStorm)

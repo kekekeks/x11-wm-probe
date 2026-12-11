@@ -48,12 +48,18 @@ if (!monitor.Start())
     return 2;
 
 Log.Info("probe", $"observing the idle desktop for {options.BaselineSeconds} s before the tests");
+var baselineEvents = monitor.CheckEventsTotal;
 Thread.Sleep(options.BaselineSeconds * 1000);
+var baselineCheckRate = options.BaselineSeconds == 0
+    ? 0
+    : (double)(monitor.CheckEventsTotal - baselineEvents) / options.BaselineSeconds;
+Log.Info("probe", $"idle rate of _NET_SUPPORTING_WM_CHECK notifications: {baselineCheckRate:0.0}/s");
 if (monitor.InStorm || monitor.StormCount > 0)
     Log.Warn("probe", "there is already a WM restart storm before the tests. The window manager may be crash-looping " +
                       "because of another client. The test results can be wrong.");
 
 var failedSteps = new List<string>();
+var findings = new List<string>();
 if (options.MonitorOnly)
 {
     Log.Info("probe", "monitor-only mode. Press Ctrl+C to stop.");
@@ -82,11 +88,13 @@ else
                     Log.Warn("probe", "unknown steps: " + string.Join(", ", unknown));
                 steps = steps.Where(s => options.Steps.Contains(s.Id)).ToList();
             }
+            repro.BaselineCheckRate = baselineCheckRate;
             repro.RunSteps(steps);
             if (options.HoldSeconds > 0)
                 repro.Hold(options.HoldSeconds);
             repro.DisconnectWithMappedWindows();
             failedSteps.AddRange(repro.FailedSteps);
+            findings.AddRange(repro.Findings);
         }
     }
 
@@ -108,8 +116,11 @@ if (!options.MonitorOnly)
         Log.Ok("summary", "no step crashed or restarted the window manager");
     else
         Log.Alert("summary", "steps followed by a WM crash, restart or storm: " + string.Join(", ", failedSteps));
+    foreach (var finding in findings)
+        Log.Alert("summary", "finding: " + finding);
 }
-var problems = failedSteps.Count > 0 || monitor.StormCount > 0 || processes.TotalRestarts > 0;
+var problems = failedSteps.Count > 0 || findings.Count > 0 || monitor.StormCount > 0 || monitor.RewriteSeconds > 0
+               || processes.TotalRestarts > 0;
 Log.Info("summary", $"alerts: {Log.AlertCount}. Log file: {Log.FilePath}");
 Log.Close();
 return problems ? 1 : 0;
