@@ -291,6 +291,23 @@ internal static unsafe class X
         }
     }
 
+    [DllImport(LibX11)] public static extern nint XListProperties(nint display, nint window, out int count);
+
+    /// <summary>A GetProperty request with the given type and length (in 32-bit units); the data is dropped.</summary>
+    public static void ReadPropertyRaw(nint display, nint window, nint property, nint type, nint length)
+    {
+        if (XGetWindowProperty(display, window, property, 0, length, 0, type, out _, out _, out _, out _,
+                out var prop) == 0 && prop != 0)
+            XFree(prop);
+    }
+
+    public static void ListProperties(nint display, nint window)
+    {
+        var list = XListProperties(display, window, out _);
+        if (list != 0)
+            XFree(list);
+    }
+
     /// <summary>Reads a property of any type and drops the data. Returns false if it does not exist.</summary>
     public static bool ReadProperty(nint display, nint window, nint property)
     {

@@ -48,8 +48,13 @@ if (!monitor.Start())
     return 2;
 
 Log.Info("probe", $"observing the idle desktop for {options.BaselineSeconds} s before the tests");
+// The notifications caused by the monitor's own start-up reads must not count as idle traffic
+Thread.Sleep(1000);
 var baselineEvents = monitor.CheckEventsTotal;
+var baselineTotals = monitor.SnapshotAtomTotals();
 Thread.Sleep(options.BaselineSeconds * 1000);
+Log.Info("probe", $"root PropertyNotify events in the idle {options.BaselineSeconds} s: " +
+                  monitor.DescribeAtomDelta(baselineTotals, monitor.SnapshotAtomTotals()));
 var baselineCheckRate = options.BaselineSeconds == 0
     ? 0
     : (double)(monitor.CheckEventsTotal - baselineEvents) / options.BaselineSeconds;

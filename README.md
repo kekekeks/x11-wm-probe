@@ -78,6 +78,8 @@ Run `./x11-wm-probe --help` to see all options.
 
 | Step | Pattern |
 |---|---|
+| `property-read-feedback` | Reads `_NET_SUPPORTING_WM_CHECK` with different request shapes, other WM properties and the property lists, 20 times each. For each, it counts the root `PropertyNotify` events of every atom that the reads cause. |
+| `notification-read-loop` | Reacts to each `_NET_SUPPORTING_WM_CHECK` notification with the reads that Avalonia 12.2 does, at once, then limited to once per 100 ms. 3 seconds each. |
 | `conventional-window` | Control step: a conventional window. If the WM fails here, the problem is not specific to Avalonia. |
 | `no-wm-hints` | A window without `WM_HINTS`. |
 | `premap-state-messages` | `_NET_WM_STATE` and `_NET_ACTIVE_WINDOW` client messages for windows that are not mapped. |
@@ -96,6 +98,23 @@ Run `./x11-wm-probe --help` to see all options.
 | `sync-without-counter` | `_NET_WM_SYNC_REQUEST` in `WM_PROTOCOLS` without a counter. |
 | `avalonia-like-window` | The full window creation sequence of an Avalonia window. |
 | `client-disconnect` | The client disconnects while a window is still mapped. This step always runs last. |
+
+## Manual check without the probe
+
+These commands show if reading `_NET_SUPPORTING_WM_CHECK` makes the X server rewrite it. Each command stops after 5 seconds.
+
+```sh
+# Idle rewrites, no reader (normal server: 0)
+timeout 5 xev -root -event property > xev.txt; grep -c _NET_SUPPORTING_WM_CHECK xev.txt
+
+# xprop reads the property again after each change (normal server: 1 line)
+timeout 5 xprop -root -spy _NET_SUPPORTING_WM_CHECK > spy.txt; wc -l spy.txt
+
+# Control: a property that is not involved (expect a few lines)
+timeout 5 xprop -root -spy _NET_ACTIVE_WINDOW > spy-active.txt; wc -l spy-active.txt
+```
+
+If the second command writes thousands of lines and the others do not, each read of the property makes the server rewrite it.
 
 ## Requirements
 

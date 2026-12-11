@@ -206,46 +206,59 @@ internal sealed class Repro : IDisposable
     private void StepReadFeedback()
     {
         var check = _monitor.Current.CheckWindow;
-        var targets = new List<(string Label, nint Window, string Property)>
+        var checkAtom = A("_NET_SUPPORTING_WM_CHECK");
+        var probes = new List<(string Label, Action Read)>
         {
-            ("root", _root, "_NET_SUPPORTING_WM_CHECK"),
-            ("root", _root, "_NET_SUPPORTED"),
-            ("root", _root, "_NET_ACTIVE_WINDOW"),
-            ("root", _root, "_NET_WORKAREA"),
-            ("root", _root, "_NET_CLIENT_LIST"),
+            ("GetProperty _NET_SUPPORTING_WM_CHECK on the root, any type, full length",
+                () => X.ReadPropertyRaw(_d, _root, checkAtom, 0, 0x7fffffff)),
+            ("GetProperty _NET_SUPPORTING_WM_CHECK on the root, type WINDOW, 8 units (Avalonia's request)",
+                () => X.ReadPropertyRaw(_d, _root, checkAtom, X.XA_WINDOW, 8)),
+            ("GetProperty _NET_SUPPORTING_WM_CHECK on the root, length 0 (type and size only)",
+                () => X.ReadPropertyRaw(_d, _root, checkAtom, 0, 0)),
+            ("GetProperty _NET_SUPPORTING_WM_CHECK on the root, wrong type ATOM (no data returned)",
+                () => X.ReadPropertyRaw(_d, _root, checkAtom, X.XA_ATOM, 8)),
+            ("ListProperties on the root", () => X.ListProperties(_d, _root)),
         };
         if (check != 0)
         {
-            targets.Insert(1, ("check window", check, "_NET_SUPPORTING_WM_CHECK"));
-            targets.Insert(2, ("check window", check, "_NET_WM_NAME"));
+            probes.Add(("GetProperty _NET_SUPPORTING_WM_CHECK on the check window",
+                () => X.ReadPropertyRaw(_d, check, checkAtom, 0, 0x7fffffff)));
+            probes.Add(("GetProperty _NET_WM_NAME on the check window",
+                () => X.ReadPropertyRaw(_d, check, A("_NET_WM_NAME"), 0, 0x7fffffff)));
+            probes.Add(("ListProperties on the check window", () => X.ListProperties(_d, check)));
         }
         else
-            Log.Warn("repro", "no _NET_SUPPORTING_WM_CHECK window is known, only root properties are read");
+            Log.Warn("repro", "no _NET_SUPPORTING_WM_CHECK window is known, the check window is not tested");
+        foreach (var name in new[] { "_NET_SUPPORTED", "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_CLIENT_LIST",
+                                     "_NET_CURRENT_DESKTOP", "_NET_NUMBER_OF_DESKTOPS" })
+        {
+            var atom = A(name);
+            probes.Add(($"GetProperty {name} on the root", () => X.ReadPropertyRaw(_d, _root, atom, 0, 0x7fffffff)));
+        }
 
         const int reads = 20;
-        foreach (var (label, window, property) in targets)
+        foreach (var (label, read) in probes)
         {
             Pump(300);
             var idleStart = _monitor.CheckEventsTotal;
             Pump(500);
             var idlePerSecond = (_monitor.CheckEventsTotal - idleStart) * 2.0;
 
+            var totalsBefore = _monitor.SnapshotAtomTotals();
             var before = _monitor.CheckEventsTotal;
             var clock = Stopwatch.StartNew();
-            var exists = true;
             for (var i = 0; i < reads; i++)
-                exists &= X.ReadProperty(_d, window, A(property));
+                read();
             Pump(400);
             var count = _monitor.CheckEventsTotal - before;
             var perRead = Math.Max(0, count - idlePerSecond * clock.Elapsed.TotalSeconds) / reads;
-            var message = $"reading {property} on the {label} {reads} times: {count} _NET_SUPPORTING_WM_CHECK " +
-                          $"notifications, {perRead:0.00} per read{(exists ? "" : " (the property does not exist)")}";
+            var allAtoms = _monitor.DescribeAtomDelta(totalsBefore, _monitor.SnapshotAtomTotals());
+            var message = $"{label}, {reads} times: {perRead:0.00} _NET_SUPPORTING_WM_CHECK notifications per read " +
+                          $"(idle {idlePerSecond:0}/s). All root PropertyNotify events: {allAtoms}";
             if (perRead >= 0.5)
             {
-                Log.Alert("repro", message + ". Reading this property makes the server rewrite " +
-                                   "_NET_SUPPORTING_WM_CHECK.");
-                _findings.Add($"reading {property} on the {label} causes {perRead:0.0} _NET_SUPPORTING_WM_CHECK " +
-                              "notifications per read");
+                Log.Alert("repro", message);
+                _findings.Add($"{label}: {perRead:0.0} _NET_SUPPORTING_WM_CHECK notifications per read");
             }
             else
                 Log.Ok("repro", message);

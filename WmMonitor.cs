@@ -31,6 +31,7 @@ internal sealed class WmMonitor : IDisposable
     private readonly ManualResetEventSlim _ready = new();
     private readonly Dictionary<nint, string> _atomNames = new();
     private readonly Dictionary<nint, int> _atomCounts = new();
+    private readonly Dictionary<nint, long> _atomTotals = new();
     private readonly object _lock = new();
     private Thread? _thread;
     private volatile bool _stop;
@@ -190,13 +191,32 @@ internal sealed class WmMonitor : IDisposable
 
     private string AtomName(nint atom)
     {
-        if (_atomNames.TryGetValue(atom, out var name))
-            return name;
-        var ptr = X.XGetAtomName(_d, atom);
-        name = X.PtrToString(ptr) ?? $"atom {atom}";
-        if (ptr != 0)
-            X.XFree(ptr);
-        return _atomNames[atom] = name;
+        lock (_atomNames)
+        {
+            if (_atomNames.TryGetValue(atom, out var name))
+                return name;
+            // Safe from other threads: XInitThreads makes the display lock itself
+            var ptr = X.XGetAtomName(_d, atom);
+            name = X.PtrToString(ptr) ?? $"atom {atom}";
+            if (ptr != 0)
+                X.XFree(ptr);
+            return _atomNames[atom] = name;
+        }
+    }
+
+    /// <summary>Totals of root window PropertyNotify events for each atom, since the start.</summary>
+    public Dictionary<nint, long> SnapshotAtomTotals()
+    {
+        lock (_atomTotals)
+            return new Dictionary<nint, long>(_atomTotals);
+    }
+
+    /// <summary>Formats the per-atom difference between two snapshots, largest first.</summary>
+    public string DescribeAtomDelta(Dictionary<nint, long> before, Dictionary<nint, long> after)
+    {
+        var delta = after.Select(a => (Atom: a.Key, Count: a.Value - before.GetValueOrDefault(a.Key)))
+            .Where(a => a.Count > 0).OrderByDescending(a => a.Count).ToList();
+        return delta.Count == 0 ? "none" : string.Join(", ", delta.Select(a => $"{AtomName(a.Atom)}={a.Count}"));
     }
 
     private void Handle(ref XEvent ev)
@@ -205,6 +225,8 @@ internal sealed class WmMonitor : IDisposable
         {
             case X.PropertyNotify when ev.window == _root:
                 _atomCounts[ev.property_atom] = _atomCounts.GetValueOrDefault(ev.property_atom) + 1;
+                lock (_atomTotals)
+                    _atomTotals[ev.property_atom] = _atomTotals.GetValueOrDefault(ev.property_atom) + 1;
                 if (_inStorm)
                     _stormEvents++;
                 if (ev.property_atom == _checkAtom)

@@ -54,11 +54,30 @@ internal static class AvaloniaStage
         child.BeginErrorReadLine();
 
         var ok = true;
-        if (!child.WaitForExit(timeoutSeconds * 1000))
+        // A feedback loop also loads the X server for everyone else on it, so do not let it run long
+        const int loopSecondsLimit = 10;
+        var loopSeconds = 0;
+        var lastEvents = monitor.CheckEventsTotal;
+        while (!child.WaitForExit(1000))
         {
-            Log.Alert("avalonia", $"the Avalonia app did not finish in {timeoutSeconds} s. It is stuck. Killing it.");
-            child.Kill(true);
-            ok = false;
+            var events = monitor.CheckEventsTotal;
+            loopSeconds = events - lastEvents > 1000 ? loopSeconds + 1 : 0;
+            lastEvents = events;
+            if (loopSeconds >= loopSecondsLimit)
+            {
+                Log.Alert("avalonia", $"_NET_SUPPORTING_WM_CHECK notifications ran above 1000/s for {loopSecondsLimit} s " +
+                                      "(feedback loop). Killing the app to protect the X server.");
+                child.Kill(true);
+                ok = false;
+                break;
+            }
+            if (clock.Elapsed.TotalSeconds >= timeoutSeconds)
+            {
+                Log.Alert("avalonia", $"the Avalonia app did not finish in {timeoutSeconds} s. It is stuck. Killing it.");
+                child.Kill(true);
+                ok = false;
+                break;
+            }
         }
         child.WaitForExit();
         if (ok && child.ExitCode != 0)
