@@ -88,6 +88,10 @@ internal sealed class Repro : IDisposable
             "that the reads cause. A server that rewrites the property when it is read sends a client that " +
             "re-reads it on each notification into an endless loop.",
             StepReadFeedback),
+        new("notification-read-loop",
+            "Reacts to each _NET_SUPPORTING_WM_CHECK notification like Avalonia 12.2 does: 5 property reads at " +
+            "once, inside the event loop. Then the same reaction limited to once per 100 ms. 3 s each.",
+            StepNotificationReadLoop),
         new("conventional-window",
             "Control: a conventional window (WM_HINTS set, no pre-map messages, one write per property).",
             StepConventional),
@@ -246,6 +250,88 @@ internal sealed class Repro : IDisposable
             else
                 Log.Ok("repro", message);
         }
+    }
+
+    /// <summary>The reads Avalonia 12.2 does for each notification (OnNewWindowManager plus the active window requery).</summary>
+    private void ReactLikeAvalonia()
+    {
+        var checkAtom = A("_NET_SUPPORTING_WM_CHECK");
+        var wm = X.GetPropertyLongs(_d, _root, checkAtom, X.XA_WINDOW) is [var c, ..] ? c : 0;
+        if (wm != 0 && X.GetPropertyLongs(_d, wm, checkAtom, X.XA_WINDOW) is [var self, ..] && self == wm)
+        {
+            X.ReadProperty(_d, _root, A("_NET_SUPPORTED"));
+            X.ReadProperty(_d, wm, A("_NET_WM_NAME"));
+        }
+        X.ReadProperty(_d, _root, A("_NET_ACTIVE_WINDOW"));
+    }
+
+    private void StepNotificationReadLoop()
+    {
+        RunReadLoop("immediate, like Avalonia 12.2", 0);
+        Pump(1500);
+        RunReadLoop("at most once per 100 ms", 100);
+    }
+
+    private void RunReadLoop(string label, int minIntervalMs)
+    {
+        const double seconds = 3;
+        var checkAtom = A("_NET_SUPPORTING_WM_CHECK");
+        X.XSelectInput(_d, _root, (nint)X.PropertyChangeMask);
+        X.XSync(_d, 0);
+        var before = _monitor.CheckEventsTotal;
+        var clock = Stopwatch.StartNew();
+        var fd = X.XConnectionNumber(_d);
+        var reactions = 0;
+        var pending = true;
+        var lastReaction = double.NegativeInfinity;
+        while (clock.Elapsed.TotalSeconds < seconds)
+        {
+            // Like Avalonia's event drain loop: it only ends when the queue is empty, so check the clock inside
+            while (X.XPending(_d) != 0 && clock.Elapsed.TotalSeconds < seconds)
+            {
+                X.XNextEvent(_d, out var ev);
+                if (ev.type == X.PropertyNotify && ev.window == _root)
+                {
+                    if (ev.property_atom != checkAtom)
+                        continue;
+                    if (minIntervalMs == 0)
+                    {
+                        ReactLikeAvalonia();
+                        reactions++;
+                    }
+                    else
+                        pending = true;
+                }
+                else
+                    Handle(ref ev);
+            }
+            var now = clock.Elapsed.TotalMilliseconds;
+            if (pending && now - lastReaction >= minIntervalMs)
+            {
+                pending = false;
+                lastReaction = now;
+                ReactLikeAvalonia();
+                reactions++;
+            }
+            X.WaitReadable(fd, 10);
+        }
+        X.XSelectInput(_d, _root, 0);
+        X.XSync(_d, 0);
+        var elapsed = clock.Elapsed.TotalSeconds;
+        var count = _monitor.CheckEventsTotal - before;
+        var rate = count / elapsed;
+        var message = $"read loop ({label}): {reactions} reactions, {count} _NET_SUPPORTING_WM_CHECK " +
+                      $"notifications in {elapsed:0.0} s ({rate:0.0}/s, idle rate {BaselineCheckRate:0.0}/s)";
+        if (rate > Math.Max(100, BaselineCheckRate * 10))
+        {
+            Log.Alert("repro", message + ". The reads feed the notifications: this is the loop that hangs Avalonia.");
+            _findings.Add($"reacting to _NET_SUPPORTING_WM_CHECK notifications with reads ({label}) drives them " +
+                          $"to {rate:0}/s");
+        }
+        else
+            Log.Ok("repro", message);
+        // Let the notifications that are still in flight arrive before the next measurement
+        Pump(500);
     }
 
     /// <summary>Closes the windows the step left open, the conventional way: unmap, then destroy.</summary>
