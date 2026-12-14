@@ -123,9 +123,18 @@ if (!options.MonitorOnly)
         Log.Alert("summary", "steps followed by a WM crash, restart or storm: " + string.Join(", ", failedSteps));
     foreach (var finding in findings)
         Log.Alert("summary", "finding: " + finding);
+    if (AvaloniaStage.Verdict != null)
+    {
+        if (AvaloniaStage.VerdictIsProblem)
+            Log.Alert("summary", AvaloniaStage.Verdict);
+        else
+            Log.Ok("summary", AvaloniaStage.Verdict);
+    }
 }
-var problems = failedSteps.Count > 0 || findings.Count > 0 || monitor.StormCount > 0 || monitor.RewriteSeconds > 0
-               || processes.TotalRestarts > 0;
+// A confirmed fix means that the rewrites are known server behavior and the app copes with them
+var problems = failedSteps.Count > 0 || findings.Count > 0 || monitor.StormCount > 0
+               || (monitor.RewriteSeconds > 0 && !AvaloniaStage.FixConfirmed)
+               || processes.TotalRestarts > 0 || AvaloniaStage.VerdictIsProblem;
 Log.Info("summary", $"alerts: {Log.AlertCount}. Log file: {Log.FilePath}");
 Log.Close();
 return problems ? 1 : 0;

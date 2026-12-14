@@ -16,6 +16,16 @@ internal static class AvaloniaStage
 {
     public const string ChildArg = "--avalonia-child";
     public const string PlainArg = "--avalonia-plain";
+    private const string IdleBeginMarker = "@@idle-begin";
+    internal const int IdleMs = 8000;
+    private const int QuietMs = 2000;
+    private const int KickReads = 20;
+    private const int AfterKickMs = 4000;
+
+    /// <summary>The fix check result for the summary, or null if the check did not run.</summary>
+    public static string? Verdict { get; private set; }
+    public static bool VerdictIsProblem { get; private set; }
+    public static bool FixConfirmed { get; private set; }
 
     public static bool Run(WmMonitor monitor, bool plain, int timeoutSeconds)
     {
@@ -40,10 +50,21 @@ internal static class AvaloniaStage
         var clock = Stopwatch.StartNew();
         using var child = Process.Start(psi)!;
         Log.Info("avalonia", $"started the child process, PID {child.Id}");
+        var idleBegin = new ManualResetEventSlim();
+        string? avaloniaVersion = null;
+        long? maxStall = null;
         child.OutputDataReceived += (_, e) =>
         {
-            if (e.Data != null)
-                Log.Info("avalonia", e.Data);
+            if (e.Data == null)
+                return;
+            Log.Info("avalonia", e.Data);
+            if (e.Data == IdleBeginMarker)
+                idleBegin.Set();
+            else if (e.Data.StartsWith("Avalonia "))
+                avaloniaVersion = e.Data.Substring("Avalonia ".Length);
+            else if (e.Data.StartsWith("window closed. Longest gap between UI timer ticks: ")
+                     && long.TryParse(e.Data.Split(' ')[8], out var stall))
+                maxStall = stall;
         };
         child.ErrorDataReceived += (_, e) =>
         {
@@ -52,6 +73,13 @@ internal static class AvaloniaStage
         };
         child.BeginOutputReadLine();
         child.BeginErrorReadLine();
+        FixCheck? fixCheck = null;
+        var fixCheckThread = new Thread(() =>
+        {
+            if (!plain)
+                fixCheck = RunFixCheck(monitor, idleBegin, child);
+        }) { IsBackground = true };
+        fixCheckThread.Start();
 
         var ok = true;
         // A feedback loop also loads the X server for everyone else on it, so do not let it run long
@@ -100,6 +128,9 @@ internal static class AvaloniaStage
         else
             Log.Info("avalonia", rewriteMessage);
 
+        fixCheckThread.Join(TimeSpan.FromSeconds(10));
+        ReportVerdict(fixCheck, ok, avaloniaVersion, rate, maxStall);
+
         Thread.Sleep(1000);
         if (monitor.Generation != generation || monitor.StormCount != storms || monitor.InStorm)
         {
@@ -108,6 +139,91 @@ internal static class AvaloniaStage
             ok = false;
         }
         return ok;
+    }
+
+    private sealed record FixCheck(long Quiet, long AfterKick, bool Interrupted);
+
+    /// <summary>
+    /// Measures the notifications while the app is idle, then reads the root _NET_SUPPORTING_WM_CHECK
+    /// from another connection. A server like Exceed TurboX sends one notification for each read.
+    /// An app with the feedback loop multiplies them.
+    /// </summary>
+    private static FixCheck? RunFixCheck(WmMonitor monitor, ManualResetEventSlim idleBegin, Process child)
+    {
+        while (!idleBegin.Wait(500))
+            if (child.HasExited)
+                return null;
+        var start = monitor.CheckEventsTotal;
+        if (child.WaitForExit(QuietMs))
+            return new FixCheck(monitor.CheckEventsTotal - start, 0, true);
+        var quiet = monitor.CheckEventsTotal - start;
+
+        var display = X.XOpenDisplay(null);
+        if (display == 0)
+        {
+            Log.Warn("avalonia", "fix check: cannot open the X display for the reads");
+            return null;
+        }
+        var beforeKick = monitor.CheckEventsTotal;
+        try
+        {
+            var root = X.XRootWindow(display, X.XDefaultScreen(display));
+            var check = X.XInternAtom(display, "_NET_SUPPORTING_WM_CHECK", 0);
+            var window = X.XInternAtom(display, "WINDOW", 0);
+            Log.Info("avalonia", $"fix check: {quiet} notifications in {QuietMs} ms of idle time. " +
+                                 $"Now the probe reads the root _NET_SUPPORTING_WM_CHECK {KickReads} times.");
+            monitor.ExpectRewrites = true;
+            for (var c = 0; c < KickReads; c++)
+            {
+                X.ReadPropertyRaw(display, root, check, window, 1);
+                X.XSync(display, 0);
+            }
+        }
+        finally
+        {
+            X.XCloseDisplay(display);
+        }
+        // The monitor checks the rate once per second
+        var interrupted = child.WaitForExit(1500);
+        monitor.ExpectRewrites = false;
+        interrupted = interrupted || child.WaitForExit(AfterKickMs - 1500);
+        return new FixCheck(quiet, monitor.CheckEventsTotal - beforeKick, interrupted);
+    }
+
+    private static void ReportVerdict(FixCheck? check, bool appOk, string? version, double rate, long? maxStall)
+    {
+        var app = $"Avalonia {version ?? "(unknown version)"}";
+        var stall = maxStall is { } ms ? $", longest UI stall {ms} ms" : "";
+        if (check == null || check.Interrupted)
+        {
+            Verdict = appOk
+                ? $"{app}: the fix check did not complete, because the app stopped before the end of its idle phase"
+                : $"{app}: FEEDBACK LOOP PRESENT or the app is stuck. The probe killed the app before the " +
+                  $"fix check completed ({rate:0.0}/s for the full run{stall})";
+            VerdictIsProblem = true;
+            Log.Alert("avalonia", Verdict);
+            return;
+        }
+
+        var details = $"{check.Quiet} notifications in {QuietMs / 1000} s of idle time, {check.AfterKick} in " +
+                      $"{AfterKickMs / 1000} s after {KickReads} outside reads, {rate:0.0}/s for the full run{stall}";
+        var loop = !appOk || check.Quiet > QuietMs / 1000 * 2 || check.AfterKick > KickReads * 2 + 10 || rate > 20
+                   || maxStall > 600;
+        if (loop)
+            Verdict = $"{app}: FEEDBACK LOOP PRESENT. The app reacts to _NET_SUPPORTING_WM_CHECK notifications " +
+                      $"with more reads ({details})";
+        else if (check.AfterKick < KickReads / 2)
+            Verdict = $"{app}: no loop, but this X server does not send a notification for each read " +
+                      $"({details}). This environment cannot confirm the fix.";
+        else
+            Verdict = $"{app}: FIX CONFIRMED. The server sends a notification for each read, " +
+                      $"and the app does not react to them ({details})";
+        VerdictIsProblem = loop;
+        FixConfirmed = !loop && check.AfterKick >= KickReads / 2;
+        if (loop)
+            Log.Alert("avalonia", Verdict);
+        else
+            Log.Ok("avalonia", Verdict);
     }
 
     public static int RunChild(string[] args)
@@ -120,6 +236,35 @@ internal static class AvaloniaStage
             .WithInterFont()
             .LogToTrace()
             .StartWithClassicDesktopLifetime(args, ShutdownMode.OnMainWindowClose);
+    }
+
+    /// <summary>Prints the window manager state that Avalonia detected. It uses private API, so it uses reflection.</summary>
+    public static void ReportWmState(string when)
+    {
+        try
+        {
+            var locator = typeof(AppBuilder).Assembly.GetType("Avalonia.AvaloniaLocator")
+                          ?? Type.GetType("Avalonia.AvaloniaLocator, Avalonia.Base");
+            var resolver = locator!.GetProperty("Current")!.GetValue(null)!;
+            var platformType = Type.GetType("Avalonia.Platform.IWindowingPlatform, Avalonia.Controls")!;
+            var platform = resolver.GetType().GetMethod("GetService", [typeof(Type)])!.Invoke(resolver, [platformType]);
+            var globals = platform?.GetType().GetProperty("Globals")?.GetValue(platform);
+            if (globals == null)
+            {
+                Say($"WM state {when}: not available (platform {platform?.GetType().Name ?? "none"})");
+                return;
+            }
+            var t = globals.GetType();
+            var name = t.GetProperty("WmName")?.GetValue(globals);
+            var mode = t.GetProperty("ActivationTrackingMode")?.GetValue(globals);
+            var supported = t.GetProperty("NetSupported")?.GetValue(globals) as Array;
+            Say($"WM state {when}: name \"{name ?? "(none)"}\", activation tracking {mode}, " +
+                $"_NET_SUPPORTED atoms: {supported?.Length.ToString() ?? "none"}");
+        }
+        catch (Exception e)
+        {
+            Say($"WM state {when}: cannot read it ({e.GetType().Name}: {e.Message})");
+        }
     }
 
     public static void Say(string message)
@@ -222,8 +367,12 @@ internal sealed class ProbeWindow : Window
     private async Task RunScenario()
     {
         await Task.Delay(1500);
+        AvaloniaStage.ReportWmState("after start");
         if (_plain)
             return;
+        AvaloniaStage.Say("@@idle-begin");
+        await Task.Delay(AvaloniaStage.IdleMs);
+        AvaloniaStage.Say("idle phase ended");
         await Step("maximize", () => WindowState = WindowState.Maximized);
         await Step("normal", () => WindowState = WindowState.Normal);
         await Step("fullscreen", () => WindowState = WindowState.FullScreen);
@@ -247,5 +396,6 @@ internal sealed class ProbeWindow : Window
         await Step("close the dialog", () => dialog!.Close());
         await Step("hide", Hide);
         await Step("show", Show);
+        AvaloniaStage.ReportWmState("after the tour");
     }
 }

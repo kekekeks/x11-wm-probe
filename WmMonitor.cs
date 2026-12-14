@@ -72,6 +72,9 @@ internal sealed class WmMonitor : IDisposable
     /// <summary>Seconds in which the WM rewrote _NET_SUPPORTING_WM_CHECK often without being replaced.</summary>
     public int RewriteSeconds => Volatile.Read(ref _rewriteSeconds);
 
+    /// <summary>While set, rewrites come from reads that the probe does on purpose and are not counted.</summary>
+    public volatile bool ExpectRewrites;
+
     public bool InStorm
     {
         get
@@ -390,6 +393,12 @@ internal sealed class WmMonitor : IDisposable
 
     private void UpdateRewriteStorm(bool active, string details)
     {
+        if (active && ExpectRewrites)
+        {
+            Log.Info("monitor", $"{_checkEventsThisSecond} _NET_SUPPORTING_WM_CHECK rewrites in the last second, " +
+                                "caused by the reads of the probe. " + details);
+            return;
+        }
         if (active)
         {
             _rewriteSeconds++;

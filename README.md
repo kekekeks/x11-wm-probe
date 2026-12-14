@@ -12,6 +12,16 @@ The tool has four parts:
    - processes of the current user that exit and start again with the same command line (a restart or a crash loop).
 2. **Repro.** A plain Xlib client (no toolkit) does the patterns one at a time. Each step closes its windows when it ends (unmap, then destroy). After each step, the tool checks whether the WM is still the same process.
 3. **Avalonia check.** As a final check, the tool starts an Avalonia "Hello, World!" application in a child process. The application maximizes, goes fullscreen, minimizes, restores, shows a modal dialog, hides and shows again. The tool also reports if the UI thread of the application gets blocked.
+
+   Before the window state tour, the application stays idle for 8 seconds. In this time, the tool does a fix check for the `_NET_SUPPORTING_WM_CHECK` feedback loop:
+   1. The tool counts the notifications for 2 seconds. A correct application causes none.
+   2. The tool reads the root `_NET_SUPPORTING_WM_CHECK` 20 times from its own connection.
+   3. The tool counts the notifications for 4 seconds after the reads.
+
+   A server like OpenText Exceed TurboX sends one notification for each read. If the application reads the property again for each notification, the count grows without limit. The summary shows one of these verdicts:
+   - `FIX CONFIRMED`: the server sends a notification for each read, and the application does not react to them.
+   - `FEEDBACK LOOP PRESENT`: the application reacts to the notifications with more reads.
+   - `This environment cannot confirm the fix`: the server does not send a notification for each read.
 4. **Log.** All output goes to the console and to a log file.
 
 ## Build
@@ -33,6 +43,12 @@ The Avalonia check uses Avalonia 12.2.0. To test the Avalonia version that your 
 
 ```sh
 ./publish.sh linux-x64 -p:AvaloniaVersion=11.3.0
+```
+
+To test the packages of an Avalonia pull request, use `publish-pr.sh`. The "NuGet packages" comment of the pull request gives the package version. For example:
+
+```sh
+./publish-pr.sh 23213 12.3.999-cibuild0102058-alpha   # out/pr-23213-linux-x64/x11-wm-probe
 ```
 
 ## Run
@@ -71,7 +87,7 @@ Run `./x11-wm-probe --help` to see all options.
 | Code | Meaning |
 |---|---|
 | 0 | No WM change, storm or process restart. |
-| 1 | The tool found a WM change, a WM restart storm or a process restart. Read the `ALERT` lines in the log. |
+| 1 | The tool found a WM change, a WM restart storm, a process restart or a feedback loop. Read the `ALERT` lines in the log. |
 | 2 | The tool cannot open the X display. |
 
 ## Repro steps
